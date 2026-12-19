@@ -50,6 +50,103 @@ function slugifyId(name: string): string {
   return `${base || 'preset'}-${hash}`;
 }
 
+function isFlatPresetArrayItem(item: unknown): item is Record<string, unknown> {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const obj = item as Record<string, unknown>;
+  if (typeof obj.name !== 'string' || typeof obj.content !== 'string') return false;
+  if ('role' in obj && obj.role !== undefined && obj.role !== 'system' && obj.role !== 'user' && obj.role !== 'assistant') {
+    return false;
+  }
+  if ('enabled' in obj && obj.enabled !== undefined && typeof obj.enabled !== 'boolean') {
+    return false;
+  }
+  for (const key of ['findRegex', 'find_regex', 'replaceString', 'replace_string', 'regex', 'replacement', 'scripts', 'scriptName', 'script_name', 'placement', 'info']) {
+    if (key in obj) return false;
+  }
+  return true;
+}
+
+const STANDARD_PRESET_MARKERS: ReadonlyArray<{ identifier: string; name: string }> = [
+  { identifier: 'worldInfoBefore', name: 'World Info (before)' },
+  { identifier: 'personaDescription', name: 'Persona Description' },
+  { identifier: 'charDescription', name: 'Char Description' },
+  { identifier: 'charPersonality', name: 'Char Personality' },
+  { identifier: 'scenario', name: 'Scenario' },
+  { identifier: 'worldInfoAfter', name: 'World Info (after)' },
+  { identifier: 'dialogueExamples', name: 'Dialogue Examples' },
+];
+
+function parseFlatPresetArray(
+  raw: Record<string, unknown>[],
+  opts?: { name?: string; id?: string },
+): Preset {
+  const mapped: PresetPromptItem[] = raw.map((item, idx) => {
+    const content = String(item.content ?? '');
+    const roleRaw = String(item.role ?? 'system');
+    const role: 'system' | 'user' | 'assistant' =
+      roleRaw === 'user' || roleRaw === 'assistant' ? roleRaw : 'system';
+    const itemName = String(item.name ?? `Prompt ${idx + 1}`);
+    const slug = itemName
+      .toLowerCase()
+      .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24);
+    return {
+      identifier: `flat-${idx + 1}-${slug || 'item'}`,
+      name: itemName,
+      role,
+      content,
+      enabled: item.enabled !== false,
+      marker: false,
+      injectionPosition: 0,
+      injectionDepth: 4,
+      injectionOrder: 100,
+      isSectionHeader: content.trim().length === 0,
+      forbidOverrides: false,
+    };
+  });
+
+  // Keep any trailing COT / thinking_protocol block(s) after chatHistory so they retain high recency,
+  // and always inject standard slot markers so card/persona/lorebook context is never dropped.
+  let splitIdx = mapped.length;
+  while (
+    splitIdx > 0 &&
+    (/^cot(?:\s*[（(]|$)/i.test(mapped[splitIdx - 1].name.trim()) ||
+      /<thinking_protocol>/i.test(mapped[splitIdx - 1].content))
+  ) {
+    splitIdx -= 1;
+  }
+  const makeMarker = (identifier: string, name: string): PresetPromptItem => ({
+    identifier,
+    name,
+    role: 'system',
+    content: '',
+    enabled: true,
+    marker: true,
+    injectionPosition: 0,
+    injectionDepth: 4,
+    injectionOrder: 100,
+    isSectionHeader: false,
+    forbidOverrides: false,
+  });
+  const prompts: PresetPromptItem[] = [
+    ...mapped.slice(0, splitIdx),
+    ...STANDARD_PRESET_MARKERS.map((m) => makeMarker(m.identifier, m.name)),
+    makeMarker('chatHistory', 'Chat History'),
+    ...mapped.slice(splitIdx),
+  ];
+
+  const name = opts?.name ?? 'Imported Preset';
+  return {
+    id: opts?.id ?? slugifyId(name),
+    name,
+    prompts,
+    regexScripts: [],
+    samplingMeta: {},
+    importedAt: new Date().toISOString(),
+  };
+}
+
 export function parsePresetJson(
   raw: unknown,
   opts?: { name?: string; id?: string },
@@ -59,6 +156,9 @@ export function parsePresetJson(
   }
   if (isHelperScriptImportJson(raw)) {
     throw new Error('这是独立酒馆助手脚本 JSON，请使用「导入助手脚本 JSON」。');
+  }
+  if (Array.isArray(raw) && raw.length > 0 && raw.every(isFlatPresetArrayItem)) {
+    return parseFlatPresetArray(raw, opts);
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Preset JSON must be an object');

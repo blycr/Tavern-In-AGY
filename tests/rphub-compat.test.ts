@@ -29,6 +29,7 @@ import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore } from '../src/core/story-log.js';
 import { commitStoryTurn } from '../src/agy/commit-turn.js';
 import { extractCardJsonFromPngBuffer, extractCardJsonFromPngBufferAsync } from '../src/ui/png-unpack.js';
+import { compilePreset, parsePresetJson } from '../src/core/preset-parser.js';
 import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
 import type { SessionRuntime, TavernConfig } from '../src/core/types.js';
 
@@ -496,5 +497,51 @@ describe('RP-Hub declarative UI templates & sandbox data-slash bridge', () => {
     });
     expect(doc).toContain("closest('[data-slash]')");
     expect(doc).toContain("const marker = '(?' + mod + ')'");
+  });
+});
+
+describe('RP-Hub flat preset array import', () => {
+  it('parses flat {name, role?, content, enabled?} arrays, inserts context markers, and places COT post-history', () => {
+    const preset = parsePresetJson(
+      [
+        { name: '核心规则', role: 'system', content: 'Rule for {{char}}', enabled: true },
+        { name: '预注入', role: 'user', content: 'User note', enabled: false },
+        { name: 'COT', content: '<thinking_protocol>Plan turn</thinking_protocol>', enabled: true },
+      ],
+      { name: 'FlatPreset', id: 'flat-test' },
+    );
+    expect(preset.id).toBe('flat-test');
+    expect(preset.prompts.filter((p) => p.marker).map((p) => p.identifier)).toEqual([
+      'worldInfoBefore',
+      'personaDescription',
+      'charDescription',
+      'charPersonality',
+      'scenario',
+      'worldInfoAfter',
+      'dialogueExamples',
+      'chatHistory',
+    ]);
+    const compiled = compilePreset(
+      preset,
+      { user: 'Reader', char: 'Hero', vars: {} },
+      {
+        worldInfoBefore: 'WI_B',
+        personaDescription: 'PER',
+        charDescription: 'DESC',
+        charPersonality: 'PERS',
+        scenario: 'SCEN',
+        worldInfoAfter: 'WI_A',
+        dialogueExamples: 'EX',
+      },
+    );
+    expect(compiled.staticText).toContain('Rule for Hero');
+    expect(compiled.staticText).not.toContain('User note');
+    expect(compiled.staticText).toContain('WI_B');
+    expect(compiled.staticText).toContain('DESC');
+    expect(compiled.staticText).toContain('WI_A');
+    expect(compiled.postHistoryText).toContain('<thinking_protocol>Plan turn</thinking_protocol>');
+    expect(() => parsePresetJson([{ name: 'Bad', content: 'x', role: 'invalid' }])).toThrow(
+      'Preset JSON must be an object',
+    );
   });
 });
