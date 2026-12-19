@@ -22,9 +22,46 @@ function toStringArray(val: unknown): string[] {
   return [];
 }
 
-function mapPosition(pos: unknown): 'before_char' | 'after_char' | 'in_chat' {
-  if (pos === 0 || pos === 'before_char') return 'before_char';
-  if (pos === 4 || pos === 'in_chat') return 'in_chat';
+function mapPosition(pos: unknown): LorebookEntry['position'] {
+  if (pos === 0) return 'before_char';
+  if (pos === 1) return 'after_char';
+  if (pos === 2 || pos === 3) return 'global_note';
+  if (pos === 4 || pos === undefined || pos === null) return 'in_chat';
+  if (typeof pos === 'string') {
+    const norm = pos.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    switch (norm) {
+      case 'before_char':
+      case 'before_character':
+      case 'character_top':
+      case 'before_examples':
+      case 'example_top':
+      case 'before':
+        return 'before_char';
+      case 'after_char':
+      case 'after_character':
+      case 'character_bottom':
+      case 'after_examples':
+      case 'example_bottom':
+      case 'after':
+        return 'after_char';
+      case 'global_note':
+      case 'an_top':
+      case 'an_bottom':
+      case 'author_note':
+        return 'global_note';
+      case 'system_top':
+        return 'system_top';
+      case 'system_bottom':
+        return 'system_bottom';
+      case 'user_top':
+        return 'user_top';
+      case 'assistant_top':
+        return 'assistant_top';
+      case 'at_depth':
+      case 'in_chat':
+        return 'in_chat';
+    }
+  }
   return 'after_char';
 }
 
@@ -120,6 +157,18 @@ export function parseLorebookJson(
         ext.match_whole_words,
         ext.matchWholeWords,
       ),
+      useRegex: pickOptionalBool(e.useRegex, e.use_regex, ext.use_regex, ext.useRegex),
+      probability:
+        typeof (e.probability ?? ext.probability) === 'number' &&
+        Number.isFinite(Number(e.probability ?? ext.probability))
+          ? Number(e.probability ?? ext.probability)
+          : undefined,
+      useProbability: pickOptionalBool(
+        e.useProbability,
+        e.use_probability,
+        ext.use_probability,
+        ext.useProbability,
+      ),
       excludeRecursion: Boolean(
         e.excludeRecursion ?? e.exclude_recursion ?? ext.exclude_recursion ?? ext.excludeRecursion,
       ),
@@ -153,7 +202,17 @@ export function parseLorebookJson(
   };
 }
 
-function matchesKeyword(haystack: string, keyword: string, caseSensitive: boolean): boolean {
+function escapeRegExpLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesKeyword(
+  haystack: string,
+  keyword: string,
+  caseSensitive: boolean,
+  useRegex = false,
+  matchWholeWords = false,
+): boolean {
   if (!keyword) return false;
   // Regex syntax: /pattern/flags
   if (keyword.startsWith('/') && keyword.lastIndexOf('/') > 0) {
@@ -167,6 +226,18 @@ function matchesKeyword(haystack: string, keyword: string, caseSensitive: boolea
       return false;
     }
   }
+  if (useRegex) {
+    try {
+      const re = new RegExp(keyword, caseSensitive ? '' : 'i');
+      return re.test(haystack);
+    } catch {
+      // fall through to literal match on invalid regex syntax
+    }
+  }
+  if (matchWholeWords && /^[A-Za-z0-9_]+(?:[\s-]+[A-Za-z0-9_]+)*$/.test(keyword)) {
+    const re = new RegExp(`\\b${escapeRegExpLiteral(keyword)}\\b`, caseSensitive ? '' : 'i');
+    return re.test(haystack);
+  }
   if (caseSensitive) {
     return haystack.includes(keyword);
   }
@@ -176,14 +247,16 @@ function matchesKeyword(haystack: string, keyword: string, caseSensitive: boolea
 function matchesEntry(haystack: string, entry: LorebookEntry): boolean {
   if (!entry.enabled || !entry.content.trim() || entry.keys.length === 0) return false;
   const cs = Boolean(entry.caseSensitive);
-  const primaryHit = entry.keys.some((k) => matchesKeyword(haystack, k, cs));
+  const useRe = Boolean(entry.useRegex);
+  const wholeWords = Boolean(entry.matchWholeWords);
+  const primaryHit = entry.keys.some((k) => matchesKeyword(haystack, k, cs, useRe, wholeWords));
   if (!primaryHit) return false;
 
   if (!entry.selective || entry.secondaryKeys.length === 0) {
     return true;
   }
 
-  const hits = entry.secondaryKeys.map((k) => matchesKeyword(haystack, k, cs));
+  const hits = entry.secondaryKeys.map((k) => matchesKeyword(haystack, k, cs, useRe, wholeWords));
   switch (entry.selectiveLogic) {
     case 0: // AND_ANY
       return hits.some(Boolean);
@@ -204,6 +277,8 @@ export interface LorebookScanOptions {
   cooldownTurns: number;
   injectedLorebookTurns: Record<string, number>;
   tokenBudgetOverride?: number;
+  /** Optional deterministic RNG in [0, 1) for entry probability checks (defaults to Math.random). */
+  rng?: () => number;
 }
 
 export interface TriggeredLorebookEntry {
@@ -261,8 +336,10 @@ export function scanLorebooks(
     }
   }
 
-  // Iterative scan + recursive expansion
+  // Iterative scan + recursive expansion (track hit step so direct matches win budget over recursive matches)
+  const candidatesWithStep: Array<TriggeredLorebookEntry & { step: number }> = [];
   const maxSteps = Math.max(1, ...lorebooks.map((b) => (b.recursiveScanning ? b.maxRecursionSteps || 3 : 1)));
+  const rng = options.rng ?? Math.random;
 
   for (let step = 0; step < maxSteps; step++) {
     let addedInStep = false;
@@ -286,8 +363,17 @@ export function scanLorebooks(
         const haystack = step === 0 ? entryBaseBuffer : entryBaseBuffer + recursionBuffer;
 
         if (matchesEntry(haystack, entry)) {
+          if (
+            entry.useProbability !== false &&
+            typeof entry.probability === 'number' &&
+            entry.probability < 100
+          ) {
+            if (entry.probability <= 0 || rng() * 100 >= entry.probability) {
+              continue;
+            }
+          }
           candidateKeys.add(entryKey);
-          candidates.push({ bookId: book.id, entryKey, entry });
+          candidatesWithStep.push({ bookId: book.id, entryKey, entry, step });
           addedInStep = true;
           if (!entry.preventRecursion) {
             recursionAdditions += '\n' + entry.content;
@@ -300,8 +386,9 @@ export function scanLorebooks(
     recursionBuffer += recursionAdditions;
   }
 
-  // Sort by ST order descending (higher order = higher priority)
-  candidates.sort((a, b) => b.entry.order - a.entry.order);
+  // Prioritize direct hits (step 0) over recursive hits when allocating token budget,
+  // then sort by ST order descending for stable priority within the same step.
+  candidatesWithStep.sort((a, b) => a.step - b.step || b.entry.order - a.entry.order);
 
   // Isolate structured TableDB virtual lorebook budget from standard card/external lorebooks
   // so high-order DB rows (10000+) never inflate card budgets or starve card green-light entries.
@@ -320,7 +407,7 @@ export function scanLorebooks(
   let triggeredStandardCount = 0;
   let triggeredTableDbCount = 0;
 
-  for (const item of candidates) {
+  for (const item of candidatesWithStep) {
     const lastTurn = options.injectedLorebookTurns[item.entryKey];
     if (
       lastTurn !== undefined &&
@@ -337,18 +424,21 @@ export function scanLorebooks(
       if (triggeredTableDbCount > 0 && usedTableDbTokens + cost > tableDbBudget) {
         continue;
       }
-      triggered.push(item);
+      triggered.push({ bookId: item.bookId, entryKey: item.entryKey, entry: item.entry });
       usedTableDbTokens += cost;
       triggeredTableDbCount += 1;
     } else {
       if (triggeredStandardCount > 0 && usedStandardTokens + cost > standardBudget) {
         continue;
       }
-      triggered.push(item);
+      triggered.push({ bookId: item.bookId, entryKey: item.entryKey, entry: item.entry });
       usedStandardTokens += cost;
       triggeredStandardCount += 1;
     }
   }
+
+  // Return selected entries sorted by ST order descending to preserve caller expectations.
+  triggered.sort((a, b) => b.entry.order - a.entry.order);
 
   return {
     constantBefore,

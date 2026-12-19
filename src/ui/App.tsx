@@ -67,6 +67,8 @@ import {
   type SandboxWorldbookEntry,
 } from './sandbox-shim';
 import { unpackCharacterCardPng } from './png-unpack';
+import { UiTemplatesPanel } from './UiTemplatesPanel';
+import type { RpHubUiTemplate } from '../core/types';
 
 if (typeof window !== 'undefined') {
   const w = window as unknown as Record<string, unknown>;
@@ -135,6 +137,7 @@ interface CardSummary {
   embeddedLorebookEntries?: EmbeddedLoreEntrySummary[];
   hasFrontendHtml?: boolean;
   hasHelperScripts?: boolean;
+  uiTemplates?: RpHubUiTemplate[];
   regexScripts?: RegexSummary[];
   regexRevision?: string;
   helperScripts?: HelperScriptSummary[];
@@ -263,6 +266,7 @@ interface BootstrapData {
   lorebooks: LorebookSummary[];
   sessionState: LiveState;
   statData?: Record<string, unknown>;
+  uiTemplateStates?: Record<string, Record<string, unknown>>;
   scopedVariables?: SandboxScopedVariables;
   latestOptions: WaveOption[];
   storyTurns: StoryTurnItem[];
@@ -553,6 +557,7 @@ export function AppView() {
             committedTurn?: StoryTurnItem;
             sessionState?: LiveState;
             statData?: Record<string, unknown>;
+            uiTemplateStates?: Record<string, Record<string, unknown>>;
             latestOptions?: WaveOption[];
           }
         | undefined;
@@ -574,6 +579,7 @@ export function AppView() {
             statBeforePreview: undefined,
             sessionState: sc.sessionState ?? prev.sessionState,
             statData: sc.statData ?? prev.statBeforePreview ?? prev.statData,
+            uiTemplateStates: sc.uiTemplateStates ?? prev.uiTemplateStates,
             latestOptions: sc.latestOptions ?? prev.latestOptions,
           };
         });
@@ -2588,6 +2594,23 @@ export function AppView() {
               </div>
             )}
 
+            {activeCard?.uiTemplates?.length ? (
+              <UiTemplatesPanel
+                templates={activeCard.uiTemplates}
+                states={data.uiTemplateStates}
+                placement="top"
+                cardContext={floorCardContext}
+                charName={activeCard.name}
+                userName={data.config.userName || 'User'}
+                onSendMessage={sendTextToChat}
+                onSetInput={(txt) => {
+                  composerTextRef.current = txt;
+                  setComposerText(txt);
+                  setStatusMsg('已将选项填入下方输入框');
+                }}
+              />
+            ) : null}
+
             {hiddenFloors > 0 && (
               <button
                 className="load-more-floors-btn"
@@ -2928,6 +2951,23 @@ export function AppView() {
                 </div>
               </>
             )}
+
+            {activeCard?.uiTemplates?.length ? (
+              <UiTemplatesPanel
+                templates={activeCard.uiTemplates}
+                states={data.uiTemplateStates}
+                placement="bottom"
+                cardContext={floorCardContext}
+                charName={activeCard.name}
+                userName={data.config.userName || 'User'}
+                onSendMessage={sendTextToChat}
+                onSetInput={(txt) => {
+                  composerTextRef.current = txt;
+                  setComposerText(txt);
+                  setStatusMsg('已将选项填入下方输入框');
+                }}
+              />
+            ) : null}
 
           </>
         )}

@@ -165,7 +165,7 @@ function InlineRegexWidget({
           mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : undefined,
         });
       } else if (msg.type === 'tavern:resize' && typeof msg.height === 'number') {
-        setHeight(Math.max(40, Math.min(1600, Math.ceil(msg.height) + 8)));
+        setHeight(Math.max(40, Math.min(12000, Math.ceil(msg.height) + 8)));
       } else if (msg.type === 'tavern:selectGreeting' && typeof msg.index === 'number') {
         onSelectGreeting?.(msg.index);
       } else if (msg.type === 'tavern:slash' && typeof msg.cmd === 'string') {

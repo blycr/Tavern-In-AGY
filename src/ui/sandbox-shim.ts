@@ -2203,8 +2203,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const trimmed = String(rawPattern).trim();
     if (!trimmed) return null;
     const m = trimmed.match(/^\\/([\\s\\S]+)\\/([gimsuyd]*)$/);
+    let pat = m ? m[1] : trimmed;
+    let fl = m ? m[2] : 'g';
+    for (const mod of ['s', 'i', 'm']){
+      const marker = '(?' + mod + ')';
+      if (pat.indexOf(marker) !== -1){
+        pat = pat.split(marker).join('');
+        if (fl.indexOf(mod) === -1) fl += mod;
+      }
+    }
     try {
-      return m ? new RegExp(m[1], m[2]) : new RegExp(trimmed, 'g');
+      return new RegExp(pat, fl);
     } catch {
       return null;
     }
@@ -3781,7 +3790,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   });
   window.addEventListener('resize', schedulePostH);
   document.addEventListener('load', schedulePostH, true);
-  document.addEventListener('click', schedulePostH, true);
+  document.addEventListener('click', function(ev){
+    const slashEl = ev.target && ev.target.closest && ev.target.closest('[data-slash]');
+    if (slashEl){
+      const cmd = slashEl.getAttribute('data-slash');
+      if (cmd){
+        try { ev.preventDefault(); } catch(e){}
+        triggerSlash(cmd);
+      }
+    }
+    schedulePostH();
+  }, true);
   document.addEventListener('transitionend', schedulePostH, true);
   document.addEventListener('animationend', schedulePostH, true);
   window.addEventListener('DOMContentLoaded', function(){

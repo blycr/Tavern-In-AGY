@@ -1,4 +1,5 @@
 import { normalizeScriptButtons } from './helper-scripts.js';
+import { composeFindRegex, normalizeSubstituteRegex } from './regex-normalize.js';
 import type { Preset, PresetPromptItem, RegexScript, TavernHelperScript } from './types.js';
 
 export const SYSTEM_PROMPT_IDS = new Set(['main', 'nsfw', 'jailbreak', 'enhanceDefinitions']);
@@ -175,8 +176,8 @@ export function fromTavernRegex(
   fallback?: RegexScript,
 ): RegexScript {
   const obj = isPlainRecord(raw) ? raw : {};
-  // Also tolerate native SillyTavern RegexScriptData shape (scriptName / findRegex)
-  if ('findRegex' in obj || ('scriptName' in obj && !('script_name' in obj))) {
+  // Also tolerate native SillyTavern RegexScriptData & RP-Hub alias shapes (scriptName/name, findRegex/regex, replaceString/replacement)
+  if ('findRegex' in obj || 'regex' in obj || (('scriptName' in obj || 'name' in obj) && !('script_name' in obj))) {
     const placement = Array.isArray(obj.placement) ? parseRegexPlacement(obj.placement) : fallback?.placement ?? [];
     const preserveLegacyWildcard =
       placement.length === 0 &&
@@ -185,14 +186,40 @@ export function fromTavernRegex(
       placement.length === 0
         ? (preserveLegacyWildcard ? undefined : true)
         : undefined;
-    const rawNativeName = obj.scriptName !== undefined && obj.scriptName !== null ? String(obj.scriptName) : '';
+    const rawNativeName =
+      obj.scriptName !== undefined && obj.scriptName !== null
+        ? String(obj.scriptName)
+        : obj.name !== undefined && obj.name !== null
+          ? String(obj.name)
+          : '';
     const nativeScriptName = rawNativeName || fallback?.scriptName || 'Unnamed Regex';
+    const rawPattern = obj.findRegex ?? obj.regex;
+    const findRegex =
+      rawPattern !== undefined && rawPattern !== null
+        ? composeFindRegex(rawPattern, obj.flags ?? obj.regexFlags)
+        : (fallback?.findRegex ?? '');
+    const replaceString =
+      obj.replaceString !== undefined && obj.replaceString !== null
+        ? String(obj.replaceString)
+        : obj.replacement !== undefined && obj.replacement !== null
+          ? String(obj.replacement)
+          : (fallback?.replaceString ?? '');
+    const disabled =
+      obj.disabled !== undefined
+        ? Boolean(obj.disabled)
+        : obj.enabled !== undefined
+          ? obj.enabled === false
+          : Boolean(fallback?.disabled);
+    const substituteRegex =
+      obj.substituteRegex !== undefined
+        ? normalizeSubstituteRegex(obj.substituteRegex)
+        : (fallback?.substituteRegex ?? 0);
     return {
       id: typeof obj.id === 'string' ? obj.id : fallback?.id,
       scriptName: nativeScriptName,
-      findRegex: String(obj.findRegex ?? fallback?.findRegex ?? ''),
-      replaceString: String(obj.replaceString ?? fallback?.replaceString ?? ''),
-      disabled: obj.disabled !== undefined ? Boolean(obj.disabled) : Boolean(fallback?.disabled),
+      findRegex,
+      replaceString,
+      disabled,
       placement,
       strictPlacement,
       trimStrings: Array.isArray(obj.trimStrings) ? obj.trimStrings.map(String) : fallback?.trimStrings,
@@ -201,7 +228,7 @@ export function fromTavernRegex(
       runOnEdit: obj.runOnEdit !== undefined ? Boolean(obj.runOnEdit) : fallback?.runOnEdit,
       minDepth: typeof obj.minDepth === 'number' ? obj.minDepth : obj.minDepth === null ? null : (fallback?.minDepth ?? null),
       maxDepth: typeof obj.maxDepth === 'number' ? obj.maxDepth : obj.maxDepth === null ? null : (fallback?.maxDepth ?? null),
-      substituteRegex: typeof obj.substituteRegex === 'number' ? obj.substituteRegex : (fallback?.substituteRegex ?? 0),
+      substituteRegex,
     };
   }
 

@@ -1,7 +1,8 @@
 import type { CharacterCard, Preset, RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
 import { findMvuBlocks } from './mvu-engine.js';
-import { blankSpans, findProtectedSpans, removeSpans } from './text-ranges.js';
+import { splitRegexAndFlags } from './regex-normalize.js';
+import { blankSpans, findProtectedSpans, mergeSpans, removeSpans, type TextSpan } from './text-ranges.js';
 
 export function resolveRegexScripts(
   globalScripts: readonly RegexScript[],
@@ -86,22 +87,123 @@ function escapeRegexChars(str: string): string {
 }
 
 /**
- * Parses a SillyTavern regex string (either `/pattern/flags` or bare `pattern`).
+ * Parses a SillyTavern regex string (either `/pattern/flags` or bare `pattern`),
+ * folding standalone inline modifiers such as `(?s)`, `(?i)`, and `(?m)`.
  */
 export function parseStRegex(rawPattern: string): RegExp | null {
-  if (!rawPattern) return null;
-  const trimmed = rawPattern.trim();
-  if (!trimmed) return null;
-
-  const slashMatch = trimmed.match(/^\/([\s\S]+)\/([gimsuyd]*)$/);
+  const parsed = splitRegexAndFlags(rawPattern, 'g');
+  if (!parsed) return null;
   try {
-    if (slashMatch) {
-      return new RegExp(slashMatch[1], slashMatch[2]);
-    }
-    return new RegExp(trimmed, 'g');
+    return new RegExp(parsed.pattern, parsed.flags);
   } catch {
     return null;
   }
+}
+
+/**
+ * Strips RP-Hub inline image generation markers (`image###...###` and `<image>...</image>`)
+ * so unrendered generation tags never leak into context when image generation is disabled.
+ */
+export function stripImageGenTags(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/<image\b[^>]*>[\s\S]*?<\/image\s*>/gi, '')
+    .replace(/image###((?:(?!image###|###)[^\r\n])*?)(?:###|(?=\r?\n)|$)/gi, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function findRegexProtectedSpans(text: string): TextSpan[] {
+  const spans = findProtectedSpans(text, {
+    fencedCode: true,
+    inlineCode: true,
+    htmlDocs: true,
+    svgBlocks: true,
+  });
+  const extraPatterns = [
+    /<ui_template_updates\b[^>]*>[\s\S]*?(?:<\/ui_template_updates\s*>|$)/gi,
+    /<!--[\s\S]*?(?:-->|$)/g,
+    /<\/?[a-zA-Z][\w:-]*(?:[^"'<>]|"[^"]*"|'[^']*')*>/g,
+  ];
+  for (const re of extraPatterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      spans.push({ start: m.index, end: m.index + m[0].length });
+    }
+  }
+  return mergeSpans(spans);
+}
+
+function replaceUnprotectedSegments(
+  text: string,
+  spans: TextSpan[],
+  transform: (segment: string) => string,
+): string {
+  if (spans.length === 0) return transform(text);
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start > cursor) {
+      parts.push(transform(text.slice(cursor, span.start)));
+    }
+    parts.push(text.slice(span.start, span.end));
+    cursor = Math.max(cursor, span.end);
+  }
+  if (cursor < text.length) {
+    parts.push(transform(text.slice(cursor)));
+  }
+  return parts.join('');
+}
+
+const REPLACE_TOKEN_RE = /\{\{match\}\}|\$\$|\$&|\$<([^>]+)>|\$(\d{1,2})/gi;
+
+function buildPreparedReplaceParts(
+  rawReplace: string,
+  macroCtx?: MacroContext,
+): Array<{ kind: 'literal'; text: string } | { kind: 'token'; raw: string; namedRef?: string; numRef?: string }> {
+  const tokens: Array<{ raw: string; namedRef?: string; numRef?: string }> = [];
+  const tokenized = rawReplace.replace(
+    REPLACE_TOKEN_RE,
+    (raw, namedRef: string | undefined, numRef: string | undefined) => {
+      const idx = tokens.length;
+      tokens.push({ raw, namedRef, numRef });
+      return `\u0000TAVERN_RTOK_${idx}\u0000`;
+    },
+  );
+
+  // Evaluate template macros & <user>/<char> ONLY on the template skeleton,
+  // so neither captured prose nor macro values containing `$&`/`$$`/`$1` are ever re-interpreted.
+  let evaluated = tokenized;
+  if (macroCtx) {
+    if (evaluated.includes('{{')) {
+      evaluated = evaluateMacros(evaluated, macroCtx);
+    }
+    if (/<(?:user|char)>/i.test(evaluated)) {
+      evaluated = evaluated
+        .replace(/<user>/gi, () => macroCtx.user)
+        .replace(/<char>/gi, () => macroCtx.char);
+    }
+  }
+
+  const parts: Array<{ kind: 'literal'; text: string } | { kind: 'token'; raw: string; namedRef?: string; numRef?: string }> = [];
+  const sentinelRe = /\u0000TAVERN_RTOK_(\d+)\u0000/g;
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+  while ((m = sentinelRe.exec(evaluated)) !== null) {
+    if (m.index > cursor) {
+      parts.push({ kind: 'literal', text: evaluated.slice(cursor, m.index) });
+    }
+    const tok = tokens[Number(m[1])];
+    if (tok) {
+      parts.push({ kind: 'token', raw: tok.raw, namedRef: tok.namedRef, numRef: tok.numRef });
+    }
+    cursor = m.index + m[0].length;
+  }
+  if (cursor < evaluated.length) {
+    parts.push({ kind: 'literal', text: evaluated.slice(cursor) });
+  }
+  return parts;
 }
 
 function applyTrimStrings(value: string, trimStrings?: string[]): string {
@@ -184,6 +286,7 @@ export function applyRegexScripts(
         block.replace(/\$\$|\$&/g, token => token === '$$' ? '$$$$' : '$$&'));
     }
     const trimStrings = script.trimStrings;
+    const preparedParts = buildPreparedReplaceParts(rawReplace, opts.macroCtx);
 
     if (needsAnchor && /StatusPlaceHolderImpl/i.test(patternStr) &&
         /<(?:!doctype|html|div|details|section|script|style|iframe)\b/i.test(rawReplace)) {
@@ -202,8 +305,8 @@ export function applyRegexScripts(
       }
     }
 
-    try {
-      text = text.replace(regex, (...args: unknown[]) => {
+    const runReplaceOn = (segment: string): string =>
+      segment.replace(regex, (...args: unknown[]) => {
         const fullMatch = String(args[0] ?? '');
         const lastArg = args[args.length - 1];
         const namedGroups: Record<string, string | undefined> | null =
@@ -225,47 +328,61 @@ export function applyRegexScripts(
 
         const trimmedMatch = applyTrimStrings(fullMatch, trimStrings);
 
-        // Single-pass replacement on rawReplace so `$` sequences inside matched prose are never re-interpreted,
-        // `$$` unescapes to literal `$`, `$&` / `{{match}}` resolve safely, and `$<name>` named captures work.
-        let replaced = rawReplace.replace(
-          /\{\{match\}\}|\$\$|\$&|\$<([^>]+)>|\$(\d{1,2})/gi,
-          (tok, namedRef: string | undefined, numRef: string | undefined) => {
-            if (tok.toLowerCase() === '{{match}}') return trimmedMatch;
-            if (tok === '$$') return '$';
-            if (tok === '$&') return trimmedMatch;
-            if (namedRef !== undefined) {
-              if (namedGroups && Object.prototype.hasOwnProperty.call(namedGroups, namedRef)) {
-                return applyTrimStrings(String(namedGroups[namedRef] ?? ''), trimStrings);
-              }
-              return tok;
-            }
-            if (numRef !== undefined) {
-              if (widgetTemplate && numRef === '0') return trimmedMatch;
-              const idx = Number(numRef) - 1;
-              if (idx >= 0 && idx < groups.length) {
-                return groups[idx] ?? '';
-              }
-              return tok;
-            }
-            return tok;
-          },
-        );
-
-        // Evaluate macros on rawReplace template markers BEFORE interpolating captured prose,
-        // or safely evaluate without dollar-sign re-interpretation on `<user>`/`<char>`.
-        if (opts.macroCtx) {
-          if (replaced.includes('{{')) {
-            replaced = evaluateMacros(replaced, opts.macroCtx);
+        // Single-pass assembly over pre-tokenized parts so neither captured prose
+        // nor macro values containing `$&`/`$$`/`$1` are ever re-interpreted.
+        const outParts: string[] = [];
+        for (const part of preparedParts) {
+          if (part.kind === 'literal') {
+            outParts.push(part.text);
+            continue;
           }
-          if (/<(?:user|char)>/i.test(replaced)) {
-            replaced = replaced
-              .replace(/<user>/gi, () => opts.macroCtx!.user)
-              .replace(/<char>/gi, () => opts.macroCtx!.char);
+          const tok = part.raw;
+          if (tok.toLowerCase() === '{{match}}') {
+            outParts.push(trimmedMatch);
+          } else if (tok === '$$') {
+            outParts.push('$');
+          } else if (tok === '$&') {
+            outParts.push(trimmedMatch);
+          } else if (part.namedRef !== undefined) {
+            if (namedGroups && Object.prototype.hasOwnProperty.call(namedGroups, part.namedRef)) {
+              outParts.push(applyTrimStrings(String(namedGroups[part.namedRef] ?? ''), trimStrings));
+            } else {
+              outParts.push(tok);
+            }
+          } else if (part.numRef !== undefined) {
+            if (widgetTemplate && part.numRef === '0') {
+              outParts.push(trimmedMatch);
+            } else {
+              const idx = Number(part.numRef) - 1;
+              outParts.push(idx >= 0 && idx < groups.length ? (groups[idx] ?? '') : tok);
+            }
+          } else {
+            outParts.push(tok);
           }
         }
-
-        return replaced;
+        return outParts.join('');
       });
+
+    try {
+      const touchesMarkupOrFence = /[<>]/.test(patternStr) || patternStr.includes('```');
+      if (touchesMarkupOrFence) {
+        text = runReplaceOn(text);
+      } else {
+        // Allow whole-message wrapper rules (e.g. `/^([\s\S]+)$/g` -> `<div class="cp-root">$1</div>`)
+        // to run once across the full floor without wrapping every inner text slice.
+        regex.lastIndex = 0;
+        const wholeMatch = regex.exec(text);
+        regex.lastIndex = 0;
+        if (wholeMatch && wholeMatch[0] === text) {
+          const wrapped = runReplaceOn(text);
+          if (wrapped.includes(text)) {
+            text = wrapped;
+            continue;
+          }
+        }
+        const protectedSpans = findRegexProtectedSpans(text);
+        text = replaceUnprotectedSegments(text, protectedSpans, runReplaceOn);
+      }
     } catch {
       // Defensive: never crash on a pathological user regex
     }
@@ -693,8 +810,20 @@ function findNextFencedHtmlBlock(input: string, fromIndex: number): ScannedFence
  * 2. `html`: Static lightweight HTML blocks (e.g., `<details>...</details>`) without styles/scripts -> native inline HTML
  * 3. `text`: Plain narrative / Markdown paragraphs -> Warm Ink Serif reader
  */
+function unwrapContainerFencedHtml(input: string): string {
+  // Handle global-wrapper regexes (e.g. `<div class='cp-root'>```...```</div>`) that trap
+  // a Markdown code fence immediately inside an outer container tag.
+  const wrappedRe = /^(\s*<(div|section|article|main|aside)\b[^>]*>)[ \t]*(`{3,})(?:html|htm|xml)?[ \t]*\r?\n([\s\S]*?)\r?\n\3[ \t]*(<\/\2\s*>\s*)$/i;
+  const m = input.match(wrappedRe);
+  if (!m) return input;
+  const innerBody = m[4];
+  if (!looksLikeHtmlFenceBody(innerBody)) return input;
+  return `${m[1]}${innerBody}${m[5]}`;
+}
+
 export function splitFloorSegments(input: string): FloorSegment[] {
   if (!input || !input.trim()) return [];
+  input = unwrapContainerFencedHtml(input);
 
   const segments: FloorSegment[] = [];
   const docAndDetailsRe =

@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import type { CharacterCard, Lorebook, RegexScript, TavernHelperScript } from './types.js';
 import { parseLorebookJson } from './lorebook-engine.js';
 import { normalizeScriptButtons } from './helper-scripts.js';
-import { parseRegexPlacement } from './tavern-helper-compat.js';
+import { collectRawRegexScripts, normalizeRawRegexScript } from './regex-normalize.js';
+import { extractUiTemplates } from './ui-template-engine.js';
 
 export function extractOriginsFromText(text: string, out: Set<string>): void {
   // Protocol-relative URLs need an HTML/CSS context. A JS line comment is not a resource.
@@ -133,15 +135,32 @@ function slugifyId(name: string): string {
   return `${base || 'card'}-${hash}`;
 }
 
+function decodeCardPayload(raw: Buffer): string {
+  const utf8Text = raw.toString('utf8').trim();
+  if (!utf8Text) {
+    throw new Error('Empty character card metadata payload');
+  }
+  if (utf8Text.startsWith('{')) {
+    JSON.parse(utf8Text);
+    return utf8Text;
+  }
+  const compact = raw.toString('latin1').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  const padded = compact + '='.repeat((4 - (compact.length % 4)) % 4);
+  const decoded = Buffer.from(padded, 'base64').toString('utf8');
+  JSON.parse(decoded);
+  return decoded;
+}
+
 /**
- * Extracts SillyTavern Chara Card V2 (`chara`) or V3 (`ccv3`) metadata from PNG tEXt chunks.
+ * Extracts SillyTavern (`ccv3`/`chara`) or RP-Hub (`RoleplayHubCard`) metadata
+ * from PNG `tEXt`, `zTXt`, or `iTXt` chunks (compressed or uncompressed).
  */
 export function parseCharacterCardPng(buffer: Buffer, fallbackName = 'Unnamed Character'): CharacterCard {
   if (buffer.length < 8 || !buffer.subarray(0, 8).equals(PNG_SIGNATURE)) {
     throw new Error('Invalid PNG file: missing PNG signature');
   }
 
-  const textChunks = new Map<string, string>();
+  const textChunks = new Map<string, Buffer>();
   let offset = 8;
 
   while (offset + 8 <= buffer.length) {
@@ -154,13 +173,50 @@ export function parseCharacterCardPng(buffer: Buffer, fallbackName = 'Unnamed Ch
       break;
     }
 
+    const chunkData = buffer.subarray(dataStart, dataEnd);
     if (type === 'tEXt') {
-      const chunkData = buffer.subarray(dataStart, dataEnd);
       const nullIdx = chunkData.indexOf(0);
       if (nullIdx !== -1) {
         const keyword = chunkData.toString('latin1', 0, nullIdx).toLowerCase();
-        const text = chunkData.toString('latin1', nullIdx + 1);
-        textChunks.set(keyword, text);
+        textChunks.set(keyword, chunkData.subarray(nullIdx + 1));
+      }
+    } else if (type === 'zTXt') {
+      const nullIdx = chunkData.indexOf(0);
+      if (nullIdx !== -1 && nullIdx + 2 <= chunkData.length) {
+        const keyword = chunkData.toString('latin1', 0, nullIdx).toLowerCase();
+        const method = chunkData[nullIdx + 1];
+        if (method === 0) {
+          try {
+            textChunks.set(keyword, zlib.inflateSync(chunkData.subarray(nullIdx + 2)));
+          } catch {
+            // ignore corrupted zTXt chunk
+          }
+        }
+      }
+    } else if (type === 'iTXt') {
+      const nullIdx = chunkData.indexOf(0);
+      if (nullIdx !== -1 && nullIdx + 3 <= chunkData.length) {
+        const keyword = chunkData.toString('latin1', 0, nullIdx).toLowerCase();
+        const compressionFlag = chunkData[nullIdx + 1];
+        const compressionMethod = chunkData[nullIdx + 2];
+        let cursor = nullIdx + 3;
+        let zeros = 0;
+        while (cursor < chunkData.length && zeros < 2) {
+          if (chunkData[cursor] === 0) zeros += 1;
+          cursor += 1;
+        }
+        if (zeros === 2 && cursor < chunkData.length) {
+          const textBytes = chunkData.subarray(cursor);
+          if (compressionFlag === 0) {
+            textChunks.set(keyword, textBytes);
+          } else if (compressionFlag === 1 && compressionMethod === 0) {
+            try {
+              textChunks.set(keyword, zlib.inflateSync(textBytes));
+            } catch {
+              // ignore corrupted compressed iTXt chunk
+            }
+          }
+        }
       }
     }
 
@@ -171,12 +227,15 @@ export function parseCharacterCardPng(buffer: Buffer, fallbackName = 'Unnamed Ch
     offset = dataEnd + 4; // skip CRC
   }
 
-  const base64Payload = textChunks.get('ccv3') ?? textChunks.get('chara');
-  if (!base64Payload) {
-    throw new Error('PNG does not contain SillyTavern character metadata (ccv3 or chara tEXt chunk)');
+  const rawPayload =
+    textChunks.get('ccv3') ??
+    textChunks.get('chara') ??
+    textChunks.get('roleplayhubcard');
+  if (!rawPayload) {
+    throw new Error('PNG does not contain character metadata (ccv3, chara, or RoleplayHubCard chunk)');
   }
 
-  const jsonStr = Buffer.from(base64Payload, 'base64').toString('utf8');
+  const jsonStr = decodeCardPayload(rawPayload);
   const parsed = JSON.parse(jsonStr);
   const avatarDataUrl = `data:image/png;base64,${buffer.toString('base64')}`;
 
@@ -213,28 +272,11 @@ export function parseCharacterCardJson(
 
   const origins = new Set<string>();
   const regexScripts: RegexScript[] = [];
-  if (Array.isArray(ext.regex_scripts)) {
-    for (const rs of ext.regex_scripts as Array<unknown>) {
-      if (!rs || typeof rs !== 'object' || Array.isArray(rs)) continue;
-      const rx = rs as Record<string, unknown>;
-      const replaceString = String(rx.replaceString ?? '');
-      extractOriginsFromText(replaceString, origins);
-      regexScripts.push({
-        id: typeof rx.id === 'string' ? rx.id : undefined,
-        scriptName: String(rx.scriptName ?? 'Unnamed Regex'),
-        findRegex: String(rx.findRegex ?? ''),
-        replaceString,
-        disabled: Boolean(rx.disabled),
-        placement: parseRegexPlacement(rx.placement),
-        trimStrings: Array.isArray(rx.trimStrings) ? rx.trimStrings.map(String) : undefined,
-        markdownOnly: Boolean(rx.markdownOnly),
-        promptOnly: Boolean(rx.promptOnly),
-        runOnEdit: rx.runOnEdit !== undefined ? Boolean(rx.runOnEdit) : undefined,
-        minDepth: typeof rx.minDepth === 'number' ? rx.minDepth : null,
-        maxDepth: typeof rx.maxDepth === 'number' ? rx.maxDepth : null,
-        substituteRegex: typeof rx.substituteRegex === 'number' ? rx.substituteRegex : 0,
-      });
-    }
+  for (const rs of collectRawRegexScripts(obj, data, ext)) {
+    if (!rs || typeof rs !== 'object' || Array.isArray(rs)) continue;
+    const normalized = normalizeRawRegexScript(rs as Record<string, unknown>);
+    extractOriginsFromText(normalized.replaceString, origins);
+    regexScripts.push(normalized);
   }
 
   const tavernHelperScripts = extractTavernHelperScripts(
@@ -242,9 +284,20 @@ export function parseCharacterCardJson(
     origins,
   );
 
+  const uiTemplates = extractUiTemplates(obj, data, ext);
+  for (const tpl of uiTemplates) {
+    extractOriginsFromText(tpl.htmlTemplate, origins);
+  }
+
   // Preserve arbitrary non-standard extension payloads (e.g. dch_portraits, dch_maps) generically
   const customExtensions = Object.fromEntries(
-    Object.entries(ext).filter(([key]) => key !== 'regex_scripts' && key !== 'tavern_helper'),
+    Object.entries(ext).filter(
+      ([key]) =>
+        key !== 'regex_scripts' &&
+        key !== 'tavern_helper' &&
+        key !== 'TavernHelper' &&
+        key !== 'rp_hub_ui_templates',
+    ),
   );
 
   const firstMessage = String(data.first_mes ?? data.firstMessage ?? '');
@@ -279,6 +332,7 @@ export function parseCharacterCardJson(
     embeddedLorebook,
     regexScripts: regexScripts.length > 0 ? regexScripts : undefined,
     tavernHelperScripts: tavernHelperScripts.length > 0 ? tavernHelperScripts : undefined,
+    uiTemplates: uiTemplates.length > 0 ? uiTemplates : undefined,
     customExtensions: Object.keys(customExtensions).length > 0 ? customExtensions : undefined,
     resourceOrigins: origins.size > 0 ? Array.from(origins) : undefined,
     importedAt: new Date().toISOString(),

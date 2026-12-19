@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { RegexScript } from './types.js';
+import { composeFindRegex, normalizeSubstituteRegex } from './regex-normalize.js';
 
 const optionalId = z.string().optional();
 const depth = z.number().int().nullable().optional();
@@ -9,10 +10,16 @@ const scriptName = z.string().refine((name) => name.trim().length > 0);
 
 const nativeRegexSchema = z.object({
   id: optionalId,
-  scriptName,
-  findRegex: z.string(),
-  replaceString: z.string(),
+  scriptName: scriptName.optional(),
+  name: scriptName.optional(),
+  findRegex: z.string().optional(),
+  regex: z.string().optional(),
+  flags: z.string().optional(),
+  regexFlags: z.string().optional(),
+  replaceString: z.string().optional(),
+  replacement: z.string().optional(),
   disabled: flag,
+  enabled: flag,
   placement: z.array(z.number().int()).optional(),
   trimStrings,
   markdownOnly: flag,
@@ -20,7 +27,7 @@ const nativeRegexSchema = z.object({
   runOnEdit: flag,
   minDepth: depth,
   maxDepth: depth,
-  substituteRegex: z.number().int().optional(),
+  substituteRegex: z.union([z.number().int(), z.boolean()]).optional(),
 });
 
 // Placement values from SillyTavern's regex engine.
@@ -55,8 +62,9 @@ const helperRegexSchema = z.object({
 function isRegexRecord(raw: unknown): raw is Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   return (
-    'findRegex' in raw || 'find_regex' in raw ||
-    ('scriptName' in raw && 'replaceString' in raw) ||
+    'findRegex' in raw || 'find_regex' in raw || 'regex' in raw ||
+    ('scriptName' in raw && ('replaceString' in raw || 'replacement' in raw)) ||
+    ('name' in raw && 'replacement' in raw) ||
     ('script_name' in raw && 'replace_string' in raw)
   );
 }
@@ -108,17 +116,28 @@ export function parseRegexImportJson(raw: unknown): RegexScript[] {
     const parsed = nativeRegexSchema.safeParse(row);
     if (!parsed.success) throw error(parsed.error.issues[0]?.path[0]);
     const rule = parsed.data;
+    const resolvedName = rule.scriptName ?? rule.name;
+    if (!resolvedName) throw error('scriptName');
+    const rawPattern = rule.findRegex ?? rule.regex;
+    if (rawPattern === undefined) throw error('findRegex');
+    const rawReplace = rule.replaceString ?? rule.replacement;
+    if (rawReplace === undefined) throw error('replaceString');
+    const disabled = rule.disabled !== undefined ? rule.disabled : rule.enabled === false;
     return {
-      ...rule,
-      disabled: rule.disabled ?? false,
-      placement: rule.placement ?? [],
+      id: rule.id,
+      scriptName: resolvedName,
+      findRegex: composeFindRegex(rawPattern, rule.flags ?? rule.regexFlags),
+      replaceString: rawReplace,
+      disabled,
+      placement: rule.placement ?? [1, 2],
       strictPlacement: rule.placement?.length === 0 ? true : undefined,
       trimStrings: rule.trimStrings ?? undefined,
       markdownOnly: rule.markdownOnly ?? false,
       promptOnly: rule.promptOnly ?? false,
+      runOnEdit: rule.runOnEdit,
       minDepth: rule.minDepth ?? null,
       maxDepth: rule.maxDepth ?? null,
-      substituteRegex: rule.substituteRegex ?? 0,
+      substituteRegex: normalizeSubstituteRegex(rule.substituteRegex),
     };
   });
 }

@@ -5,6 +5,7 @@ import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
 import type { LiveCharacterState, MvuCommand, StoryTurn, TavernConfig } from '../core/types.js';
+import { applyUiTemplateUpdates, extractUiTemplateUpdates } from '../core/ui-template-engine.js';
 import { readTurnPersona } from '../core/user-personas.js';
 import { evaluatePostCommitBackgroundWork } from './analyzer-runner.js';
 import { dispatchImTurnOutput } from './im-dispatcher.js';
@@ -47,6 +48,7 @@ export type CommitStoryTurnResult =
       slimCommittedTurn: Omit<StoryTurn, 'statData'>;
       sessionState: LiveCharacterState;
       statData: Record<string, unknown>;
+      uiTemplateStates?: Record<string, Record<string, unknown>>;
       latestOptions: Array<{ label: string; category: string; text: string }>;
       mvuAppliedCount: number;
       analyzerEval: ReturnType<typeof evaluatePostCommitBackgroundWork>;
@@ -147,7 +149,27 @@ export async function commitStoryTurn(
     undefined;
   const turnSource = session.lastTurnSource ?? 'chat';
   const turnImTarget = session.lastTurnImTarget;
-  const text = storyTurnText(mvuRes.cleanedText, mvuRes.displayText);
+  let cleanedAfterUi = mvuRes.cleanedText;
+  let displayAfterUi = mvuRes.displayText;
+  let updatedUiTemplateStates: Record<string, Record<string, unknown>> | undefined;
+  if (activeCardForMvu?.uiTemplates && activeCardForMvu.uiTemplates.length > 0) {
+    const extractedUi = extractUiTemplateUpdates(cleanedAfterUi);
+    if (extractedUi.updates.length > 0) {
+      const uiRes = applyUiTemplateUpdates(
+        activeCardForMvu.uiTemplates,
+        session.uiTemplateStatesByStoryKey?.[storyKey],
+        extractedUi.updates,
+      );
+      if (!session.uiTemplateStatesByStoryKey) session.uiTemplateStatesByStoryKey = {};
+      session.uiTemplateStatesByStoryKey[storyKey] = uiRes.states;
+      updatedUiTemplateStates = uiRes.states;
+      cleanedAfterUi = extractedUi.cleanedText;
+      if (displayAfterUi !== undefined) {
+        displayAfterUi = extractUiTemplateUpdates(displayAfterUi).cleanedText;
+      }
+    }
+  }
+  const text = storyTurnText(cleanedAfterUi, displayAfterUi);
   const turn = storyLog.appendTurn(storyKey, {
     userMessage: resolvedUserMessage,
     userName,
@@ -175,6 +197,10 @@ export async function commitStoryTurn(
     shared.lastTurnSource = undefined;
     shared.lastTurnImTarget = undefined;
     shared.statData = session.statData;
+    if (updatedUiTemplateStates) {
+      if (!shared.uiTemplateStatesByStoryKey) shared.uiTemplateStatesByStoryKey = {};
+      shared.uiTemplateStatesByStoryKey[storyKey] = updatedUiTemplateStates;
+    }
     shared.lastCommittedMvuSignature = session.lastCommittedMvuSignature;
     storage.saveSession(shared);
   }
@@ -217,6 +243,7 @@ export async function commitStoryTurn(
     slimCommittedTurn,
     sessionState: session.state,
     statData: readableMvuData(session.statData ?? {}),
+    ...(updatedUiTemplateStates ? { uiTemplateStates: updatedUiTemplateStates } : {}),
     latestOptions: session.latestOptions,
     mvuAppliedCount: mvuRes.appliedCount,
     analyzerEval,

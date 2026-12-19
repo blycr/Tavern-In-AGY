@@ -43,6 +43,7 @@ import {
 import { isDirectMain } from './is-direct-main.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
+import { resolveInitialUiTemplateStates } from '../core/ui-template-engine.js';
 import { changeUserPersona, personaRevision, readTurnPersona, readUserPersonas } from '../core/user-personas.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { isRegexSection, parseRegexImportJson } from '../core/regex-parser.js';
@@ -540,6 +541,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
           c.regexScripts?.some((r) => !r.disabled && isHtmlBeautifyRegex(r.replaceString)),
         ),
         hasHelperScripts: Boolean(c.tavernHelperScripts?.some((s) => s.enabled)),
+        uiTemplates: isActiveCard && c.uiTemplates?.length ? c.uiTemplates : undefined,
         regexScripts: isActiveCard ? (c.regexScripts ?? []).map(summarizeRegexScript) : undefined,
         regexRevision: isActiveCard ? regexRevision(c.regexScripts ?? []) : undefined,
         helperScripts: isActiveCard
@@ -592,6 +594,13 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     snapshots,
     sessionState: session.state,
     statData: readableMvuData(session.statData ?? {}),
+    uiTemplateStates:
+      !opts?.slimForPanelOpen && activeCardObj?.uiTemplates?.length
+        ? resolveInitialUiTemplateStates(
+            activeCardObj.uiTemplates,
+            session.uiTemplateStatesByStoryKey?.[storyKey],
+          )
+        : undefined,
     scopedVariables: opts?.slimForPanelOpen
       ? undefined
       : extractActiveScopedVariables(session, storyKey, cardId, config.activePresetId || 'default'),
@@ -871,6 +880,7 @@ server.registerTool(
         committedTurn: committed.slimCommittedTurn,
         sessionState: committed.sessionState,
         statData: committed.statData,
+        ...(committed.uiTemplateStates ? { uiTemplateStates: committed.uiTemplateStates } : {}),
         latestOptions: committed.latestOptions,
         ...(committed.analyzerEval.queuedCount > 0 ? { pendingAnalysis: committed.analyzerEval } : {}),
       },

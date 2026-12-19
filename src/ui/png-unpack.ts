@@ -17,9 +17,12 @@ function bytesToLatin1(bytes: Uint8Array, start: number, end: number): string {
   return out;
 }
 
+const SUPPORTED_CARD_KEYWORDS = ['ccv3', 'chara', 'roleplayhubcard'] as const;
+
 function decodeBase64ToUtf8(b64: string): string {
-  const cleaned = b64.replace(/\s+/g, '');
-  const binary = atob(cleaned);
+  const cleaned = b64.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  const padded = cleaned + '='.repeat((4 - (cleaned.length % 4)) % 4);
+  const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i);
@@ -27,7 +30,35 @@ function decodeBase64ToUtf8(b64: string): string {
   return new TextDecoder('utf-8').decode(bytes);
 }
 
-export function extractCardJsonFromPngBuffer(buffer: ArrayBuffer): string {
+function decodeCardPayloadText(rawPayload: string): string {
+  const trimmed = rawPayload.trim();
+  const jsonText = trimmed.startsWith('{') ? trimmed : decodeBase64ToUtf8(trimmed);
+  // Validate JSON upfront so malformed cards fail fast with a clear message
+  JSON.parse(jsonText);
+  return jsonText;
+}
+
+async function inflateZlibBytes(compressed: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error('当前环境不支持解压 zTXt / 压缩 iTXt 元数据块');
+  }
+  const stream = new DecompressionStream('deflate');
+  const writer = stream.writable.getWriter();
+  const copy = new Uint8Array(compressed.byteLength);
+  copy.set(compressed);
+  void writer.write(copy).then(() => writer.close(), (err) => writer.abort(err));
+  const resp = new Response(stream.readable);
+  return new Uint8Array(await resp.arrayBuffer());
+}
+
+interface RawPngTextEntry {
+  keyword: string;
+  compressed: boolean;
+  bytes: Uint8Array;
+  isUtf8: boolean;
+}
+
+function scanPngCardChunks(buffer: ArrayBuffer): Map<string, RawPngTextEntry> {
   const bytes = new Uint8Array(buffer);
   if (bytes.length < 8) {
     throw new Error('无效的 PNG 文件：文件长度不足');
@@ -39,7 +70,8 @@ export function extractCardJsonFromPngBuffer(buffer: ArrayBuffer): string {
   }
 
   const view = new DataView(buffer);
-  const textChunks = new Map<string, string>();
+  const textChunks = new Map<string, RawPngTextEntry>();
+  const wanted = new Set<string>(SUPPORTED_CARD_KEYWORDS);
   let offset = 8;
 
   while (offset + 8 <= bytes.length) {
@@ -62,8 +94,33 @@ export function extractCardJsonFromPngBuffer(buffer: ArrayBuffer): string {
       }
       if (nullIdx !== -1) {
         const keyword = bytesToLatin1(bytes, dataStart, nullIdx).toLowerCase();
-        if (keyword === 'ccv3' || keyword === 'chara') {
-          textChunks.set(keyword, bytesToLatin1(bytes, nullIdx + 1, dataEnd));
+        if (wanted.has(keyword)) {
+          textChunks.set(keyword, {
+            keyword,
+            compressed: false,
+            bytes: bytes.subarray(nullIdx + 1, dataEnd),
+            isUtf8: false,
+          });
+        }
+      }
+    } else if (type === 'zTXt') {
+      let nullIdx = -1;
+      for (let i = dataStart; i < dataEnd; i += 1) {
+        if (bytes[i] === 0) {
+          nullIdx = i;
+          break;
+        }
+      }
+      if (nullIdx !== -1 && nullIdx + 2 <= dataEnd) {
+        const keyword = bytesToLatin1(bytes, dataStart, nullIdx).toLowerCase();
+        const method = bytes[nullIdx + 1];
+        if (wanted.has(keyword) && method === 0) {
+          textChunks.set(keyword, {
+            keyword,
+            compressed: true,
+            bytes: bytes.subarray(nullIdx + 2, dataEnd),
+            isUtf8: true,
+          });
         }
       }
     } else if (type === 'iTXt') {
@@ -78,7 +135,8 @@ export function extractCardJsonFromPngBuffer(buffer: ArrayBuffer): string {
       if (nullIdx !== -1 && nullIdx + 3 <= dataEnd) {
         const keyword = bytesToLatin1(bytes, dataStart, nullIdx).toLowerCase();
         const compressionFlag = bytes[nullIdx + 1];
-        if ((keyword === 'ccv3' || keyword === 'chara') && compressionFlag === 0) {
+        const compressionMethod = bytes[nullIdx + 2];
+        if (wanted.has(keyword) && (compressionFlag === 0 || (compressionFlag === 1 && compressionMethod === 0))) {
           let cursor = nullIdx + 3;
           let zeros = 0;
           while (cursor < dataEnd && zeros < 2) {
@@ -86,8 +144,12 @@ export function extractCardJsonFromPngBuffer(buffer: ArrayBuffer): string {
             cursor += 1;
           }
           if (zeros === 2 && cursor < dataEnd) {
-            const payload = new TextDecoder('utf-8').decode(bytes.subarray(cursor, dataEnd));
-            textChunks.set(keyword, payload);
+            textChunks.set(keyword, {
+              keyword,
+              compressed: compressionFlag === 1,
+              bytes: bytes.subarray(cursor, dataEnd),
+              isUtf8: true,
+            });
           }
         }
       }
@@ -99,16 +161,43 @@ export function extractCardJsonFromPngBuffer(buffer: ArrayBuffer): string {
     offset = dataEnd + 4;
   }
 
-  const rawPayload = textChunks.get('ccv3') ?? textChunks.get('chara');
-  if (!rawPayload) {
-    throw new Error('该 PNG 图片中未找到角色卡元数据（缺少 ccv3 或 chara 数据块）');
-  }
+  return textChunks;
+}
 
-  const trimmed = rawPayload.trim();
-  const jsonText = trimmed.startsWith('{') ? trimmed : decodeBase64ToUtf8(trimmed);
-  // Validate JSON upfront so malformed cards fail fast with a clear message
-  JSON.parse(jsonText);
-  return jsonText;
+function pickCardEntry(
+  textChunks: Map<string, RawPngTextEntry>,
+  allowCompressed: boolean,
+): RawPngTextEntry | undefined {
+  for (const key of SUPPORTED_CARD_KEYWORDS) {
+    const entry = textChunks.get(key);
+    if (entry && (allowCompressed || !entry.compressed)) return entry;
+  }
+  return undefined;
+}
+
+export function extractCardJsonFromPngBuffer(buffer: ArrayBuffer): string {
+  const textChunks = scanPngCardChunks(buffer);
+  const entry = pickCardEntry(textChunks, false);
+  if (!entry) {
+    throw new Error('该 PNG 图片中未找到角色卡元数据（缺少 ccv3、chara 或 RoleplayHubCard 数据块）');
+  }
+  const rawPayload = entry.isUtf8
+    ? new TextDecoder('utf-8').decode(entry.bytes)
+    : bytesToLatin1(entry.bytes, 0, entry.bytes.length);
+  return decodeCardPayloadText(rawPayload);
+}
+
+export async function extractCardJsonFromPngBufferAsync(buffer: ArrayBuffer): Promise<string> {
+  const textChunks = scanPngCardChunks(buffer);
+  const entry = pickCardEntry(textChunks, true);
+  if (!entry) {
+    throw new Error('该 PNG 图片中未找到角色卡元数据（缺少 ccv3、chara 或 RoleplayHubCard 数据块）');
+  }
+  const resolvedBytes = entry.compressed ? await inflateZlibBytes(entry.bytes) : entry.bytes;
+  const rawPayload = entry.isUtf8 || entry.compressed
+    ? new TextDecoder('utf-8').decode(resolvedBytes)
+    : bytesToLatin1(resolvedBytes, 0, resolvedBytes.length);
+  return decodeCardPayloadText(rawPayload);
 }
 
 export async function createThumbnailDataUrl(file: Blob, maxSize = 160): Promise<string | undefined> {
@@ -153,7 +242,7 @@ export async function unpackCharacterCardPng(
   file: File,
 ): Promise<{ jsonText: string; avatarDataUrl?: string }> {
   const buf = await file.arrayBuffer();
-  const jsonText = extractCardJsonFromPngBuffer(buf);
+  const jsonText = await extractCardJsonFromPngBufferAsync(buf);
   const avatarDataUrl = await createThumbnailDataUrl(file, 160);
   return { jsonText, avatarDataUrl };
 }

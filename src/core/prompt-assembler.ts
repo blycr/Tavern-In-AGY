@@ -26,6 +26,7 @@ import { buildMemoryPromptInstruction } from './memory-engine.js';
 import { buildBopomofoFilterHint, filterSensitiveWordsToBopomofo } from './bopomofo-filter.js';
 import { buildPromptPaddingBlock } from './prompt-padding.js';
 import { resolveStoryKey } from './story-log.js';
+import { buildUiTemplatePromptContract } from './ui-template-engine.js';
 
 export function hashText(text: string): string {
   return crypto.createHash('sha1').update(text).digest('hex').slice(0, 12);
@@ -226,21 +227,40 @@ export function assembleSessionStart(params: {
   });
 
   // Merge constant + dynamically triggered lorebook entries and route every entry
-  // to its exact SillyTavern slot (`before_char`, `after_char`, `in_chat`), sorted by
-  // ST insertion_order ascending so paired header/item/footer blocks stay intact.
+  // to its exact SillyTavern / RP-Hub slot, sorted by insertion_order ascending.
   const allActiveLore = [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered];
+  const systemTopLore = allActiveLore
+    .filter((x) => x.entry.position === 'system_top')
+    .sort((a, b) => a.entry.order - b.entry.order);
   const beforeCharLore = allActiveLore
     .filter((x) => x.entry.position === 'before_char')
     .sort((a, b) => a.entry.order - b.entry.order);
   const afterCharLore = allActiveLore
     .filter((x) => x.entry.position === 'after_char')
     .sort((a, b) => a.entry.order - b.entry.order);
+  const globalNoteLore = allActiveLore
+    .filter((x) => x.entry.position === 'global_note')
+    .sort((a, b) => a.entry.order - b.entry.order);
+  const userTopLore = allActiveLore
+    .filter((x) => x.entry.position === 'user_top')
+    .sort((a, b) => a.entry.order - b.entry.order);
+  const assistantTopLore = allActiveLore
+    .filter((x) => x.entry.position === 'assistant_top')
+    .sort((a, b) => a.entry.order - b.entry.order);
+  const systemBottomLore = allActiveLore
+    .filter((x) => x.entry.position === 'system_bottom')
+    .sort((a, b) => a.entry.order - b.entry.order);
   const inChatLore = allActiveLore.filter((x) => x.entry.position === 'in_chat');
 
   // Render EJS per lorebook entry first so one malformed entry never breaks sibling entries in the same slot
   const renderEntryEjs = (content: string): string => (content.includes('<%') ? ejsRender(content) : content);
+  const rawSystemTop = systemTopLore.map((x) => renderEntryEjs(x.entry.content)).filter((s) => s.trim()).join('\n');
   const rawWiBefore = beforeCharLore.map((x) => renderEntryEjs(x.entry.content)).filter((s) => s.trim()).join('\n');
   const rawWiAfter = afterCharLore.map((x) => renderEntryEjs(x.entry.content)).filter((s) => s.trim()).join('\n');
+  const rawGlobalNote = globalNoteLore.map((x) => renderEntryEjs(x.entry.content)).filter((s) => s.trim()).join('\n');
+  const rawUserTop = userTopLore.map((x) => renderEntryEjs(x.entry.content)).filter((s) => s.trim()).join('\n');
+  const rawAssistantTop = assistantTopLore.map((x) => renderEntryEjs(x.entry.content)).filter((s) => s.trim()).join('\n');
+  const rawSystemBottom = systemBottomLore.map((x) => renderEntryEjs(x.entry.content)).filter((s) => s.trim()).join('\n');
 
   const rawSlots = {
     worldInfoBefore: rawWiBefore,
@@ -253,6 +273,9 @@ export function assembleSessionStart(params: {
   };
 
   const parts: string[] = [];
+  if (rawSystemTop) {
+    parts.push(renderText(rawSystemTop));
+  }
   const allDepthBlocks: PositionedPromptBlock[] = [];
   let deferredTrailingPostHistory = '';
   let depthSeq = 0;
@@ -356,7 +379,10 @@ export function assembleSessionStart(params: {
     parts.push(compactState);
   }
 
-  // SillyTavern-style Author's Note (short-term steering without editing card/preset)
+  // SillyTavern-style Author's Note (short-term steering without editing card/preset) + RP-Hub global_note lorebook slot
+  if (rawGlobalNote) {
+    parts.push(renderText(rawGlobalNote));
+  }
   if (config.authorsNoteEnabled && config.authorsNote?.trim()) {
     parts.push(`[Author's Note]\n${renderText(config.authorsNote.trim())}`);
   }
@@ -366,7 +392,10 @@ export function assembleSessionStart(params: {
     parts.push(`[Director Plot Guidance]\n${plotPlanText.trim()}`);
   }
 
-  // 3. [Current Turn User Input] — strictly BEFORE Depth=0 injections and Post-History Instructions
+  // 3. RP-Hub `user_top` slot + [Current Turn User Input] — strictly BEFORE Depth=0 injections and Post-History Instructions
+  if (rawUserTop) {
+    parts.push(renderText(rawUserTop));
+  }
   if (trimmedCurrentUserInput) {
     parts.push(`[Current Turn User Input]\n${trimmedCurrentUserInput}`);
   }
@@ -376,9 +405,26 @@ export function assembleSessionStart(params: {
     parts.push(postUserDepthBlocks.map((b) => b.text).join('\n'));
   }
 
+  // 4b. RP-Hub `assistant_top` slot (high-priority output protocol rules anchored right before reply)
+  if (rawAssistantTop) {
+    parts.push(renderText(rawAssistantTop));
+  }
+
   // 5. Relative blocks below `chatHistory` (Post-History Instructions / JB / Assistant Prefill) — true tail anchor
   if (deferredTrailingPostHistory) {
     parts.push(deferredTrailingPostHistory);
+  }
+
+  if (rawSystemBottom) {
+    parts.push(renderText(rawSystemBottom));
+  }
+
+  // Optional RP-Hub declarative UI template update contract (only when active card defines enabled templates)
+  const uiTemplateContract = card.uiTemplates?.length
+    ? buildUiTemplatePromptContract(card.uiTemplates, session.uiTemplateStatesByStoryKey?.[storyKey])
+    : '';
+  if (uiTemplateContract) {
+    parts.push(uiTemplateContract);
   }
 
   // Optional Memory Plugin contract: instruct the model to append a concise ~200-char <memory_summary>

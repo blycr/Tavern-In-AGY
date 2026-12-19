@@ -13,12 +13,23 @@ export interface LorebookEntry {
   comment: string;
   enabled: boolean;
   order: number;
-  position: 'before_char' | 'after_char' | 'in_chat';
+  position:
+    | 'before_char'
+    | 'after_char'
+    | 'in_chat'
+    | 'system_top'
+    | 'system_bottom'
+    | 'global_note'
+    | 'user_top'
+    | 'assistant_top';
   depth?: number;
   /** SillyTavern in-chat injection role (0=system, 1=user, 2=assistant) */
   role?: 'system' | 'user' | 'assistant';
   caseSensitive?: boolean;
   matchWholeWords?: boolean;
+  useRegex?: boolean;
+  probability?: number;
+  useProbability?: boolean;
   excludeRecursion?: boolean;
   preventRecursion?: boolean;
   delayUntilRecursion?: boolean;
@@ -62,6 +73,18 @@ import type {
 } from './table-db-types.js';
 export * from './table-db-types.js';
 
+export interface RpHubUiTemplate {
+  id: string;
+  name: string;
+  enabled: boolean;
+  order: number;
+  placement: 'top' | 'bottom';
+  htmlTemplate: string;
+  initialVariableState: Record<string, unknown>;
+  variableSchema?: string | Record<string, unknown>;
+  updateMode: 'merge' | 'replace';
+}
+
 export interface CharacterCard {
   id: string;
   name: string;
@@ -82,6 +105,7 @@ export interface CharacterCard {
   embeddedLorebook?: Lorebook;
   regexScripts?: RegexScript[];
   tavernHelperScripts?: TavernHelperScript[];
+  uiTemplates?: RpHubUiTemplate[];
   customExtensions?: Record<string, unknown>;
   resourceOrigins?: string[];
   importedAt: string;
@@ -279,6 +303,8 @@ export interface SessionRuntime {
   variables: Record<string, string>;
   /** True MVU stat_data tree (initialized from [initvar] & updated via RFC 6902 JSON Patch) */
   statData: Record<string, unknown>;
+  /** Per-story RP-Hub declarative UI template variable states (`storyKey -> templateId -> state`) */
+  uiTemplateStatesByStoryKey?: Record<string, Record<string, Record<string, unknown>>>;
   /** Isolated non-message TavernHelper variable scopes (chat/script/character/preset/global), kept cleanly separate from MVU statData */
   scopedVariables?: ScopedVariablesBuckets;
   state: LiveCharacterState;
